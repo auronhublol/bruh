@@ -321,23 +321,26 @@ do
         writefile(signal, HttpService:GenerateGUID(false))
         refresh()
         task.wait(3)
-        local rows, online, replies = {}, 0, 0
+        local rows, replies, total = {}, 0, 0
+        local partial = false
+        local now = os.time()
         for _, file in ipairs(listfiles(folder)) do
             if file:match("%d+%.json$") then
                 local ok, entry = pcall(function() return HttpService:JSONDecode(readfile(file)) end)
-                if ok and type(entry) == "table" and type(entry.name) == "string" then
-                    local updated = tonumber(entry.updated) or 0
+                if ok and type(entry) == "table" and type(entry.name) == "string"
+                    and now - (tonumber(entry.updated) or 0) <= 45 then
                     local replied = (tonumber(entry.refreshedAt) or 0) >= requestedAt
-                    local active = os.time() - updated <= 45
-                    if active then online = online + 1 end
                     if replied then replies = replies + 1 end
-                    local status = replied and "🟢 Online" or active and "🟡 Online · cached" or "🔴 Offline"
-                    local bank = money(tonumber(entry.bank))
-                    if entry.bank and tonumber(entry.bankAt) then
+                    local status = replied and "🟢 Online" or "🟡 Online · cached"
+                    local cash, balance = tonumber(entry.cash), tonumber(entry.bank)
+                    total = total + (cash or 0) + (balance or 0)
+                    if not cash or not balance then partial = true end
+                    local bank = money(balance)
+                    if balance and tonumber(entry.bankAt) then
                         bank = bank .. " <t:" .. entry.bankAt .. ":R>"
                     end
-                    local detail = ("Cash %s  •  Bank %s"):format(money(tonumber(entry.cash)), bank)
-                    if not replied then detail = detail .. "\nLast update <t:" .. updated .. ":R>" end
+                    local detail = ("Cash %s  •  Bank %s"):format(money(cash), bank)
+                    if not replied then detail = detail .. "\nLast update <t:" .. entry.updated .. ":R>" end
                     table.insert(rows, {name = entry.name .. "  ·  " .. status, value = detail})
                 end
             end
@@ -347,9 +350,10 @@ do
             embeds = {{
                 title = ("%s gained %s (%s)"):format(account.name, money(gain), source),
                 color = 3066993,
-                description = ("%d/%d online  •  %d refreshed"):format(online, #rows, replies),
+                description = ("%d online  •  %d refreshed"):format(#rows, replies),
                 fields = rows,
-                footer = {text = "Bank timestamps show when the balance was last read."},
+                footer = {text = "Total cash + bank: " .. money(total)
+                    .. (partial and " (known balances only)" or "")},
             }},
             allowed_mentions = { parse = {} },
         })
