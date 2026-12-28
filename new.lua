@@ -423,6 +423,143 @@ do
     if not ok then warn("[Money] Shared balance files unavailable") end
 end
 
+-- Discord /send runs independently of fishing, only after the Roleplay place gate.
+task.spawn(function()
+    if not (isfolder and makefolder and isfile and readfile and writefile) then
+        return warn("[Bank] Workspace APIs unavailable, listener disabled")
+    end
+    local phone = ReplicatedStorage:WaitForChild("PhoneRemotes", 20)
+    local bank = phone and phone:WaitForChild("BankRequest", 15)
+    if not bank or not bank:IsA("RemoteFunction") then return warn("[Bank] Bank unavailable") end
+
+    local folder = "SaimaiTransfers"
+    if not isfolder(folder) then pcall(makefolder, folder) end
+    local path = folder .. "/" .. player.UserId .. ".json"
+    local command = folder .. "/request.json"
+    local env = type(getgenv) == "function" and getgenv() or _G
+    local session = HttpService:GenerateGUID(false)
+    env.SaimaiBankListener = session
+    local status = {session = session, name = player.Name}
+    local function active()
+        return player.Parent and env.SaimaiBankListener == session
+    end
+    local function save()
+        if not active() then return end
+        status.time = os.time()
+        writefile(path, HttpService:JSONEncode(status))
+    end
+
+    -- A lookup may return a masked version of the requested account.
+    local function matches(value, account)
+        if type(value) == "number" then return value == tonumber(account) end
+        if type(value) ~= "string" then return false end
+        local shown = value:gsub("[%s%-]", ""):gsub("•", "*"):gsub("●", "*"):gsub("[xX]", "*")
+        if shown == account then return true end
+        if #shown == 5 and shown:match("^%d+$") then return account:find(shown, 1, true) ~= nil end
+        if #shown ~= 10 or shown:find("[^%d*]") or #(shown:gsub("%*", "")) < 5 then return false end
+        for i = 1, 10 do
+            local digit = shown:sub(i, i)
+            if digit ~= "*" and digit ~= account:sub(i, i) then return false end
+        end
+        return true
+    end
+
+    local function balance()
+        local view = bank:InvokeServer("init")
+        if not view or view.ready == false or not tonumber(view.bank) then return end
+        -- BankApp only presents a daily allowance for nonnegative values.
+        local daily = tonumber(view.dailyLeft)
+        if daily and daily < 0 then daily = nil end
+        return math.floor(tonumber(view.bank)), daily
+    end
+
+    local function lookup(account)
+        local target = bank:InvokeServer("lookup", "account", account, "")
+        if target and target.found and target.token and target.token ~= "" and tonumber(target.userId)
+            and matches(target.account, account) and type(target.name) == "string" and target.name ~= "" then
+            return target
+        end
+    end
+
+    local pending
+    local function poll()
+        if not isfile(command) then return end
+        local req = HttpService:JSONDecode(readfile(command))
+        if type(req) ~= "table" or type(req.sessions) ~= "table"
+            or req.sessions[tostring(player.UserId)] ~= session or type(req.id) ~= "string"
+            or type(req.expires) ~= "number" or req.expires <= os.time()
+            or type(req.account) ~= "string" or #req.account ~= 10 or not req.account:match("^%d+$")
+            or (req.amount ~= "all" and (type(req.amount) ~= "number" or req.amount % 1 ~= 0
+                or req.amount < 1 or req.amount > 1000000)) then return end
+
+        if req.phase == "review" and status.id ~= req.id then
+            pending = nil
+            status.id, status.result = req.id, "Lookup failed"
+            status.recipient, status.username, status.amount, status.sent = nil, nil, nil, 0
+            local funds, daily = balance()
+            if not funds then return end
+            local amount = req.amount == "all" and (funds - 1000) or req.amount
+            if amount <= 0 then status.result = "At or below reserve" return end
+            if funds < amount then status.result = "Insufficient balance" return end
+            if daily ~= nil and daily < amount then
+                status.result = ("Daily allowance ฿%s left, ฿%s requested"):format(daily, amount)
+                return
+            end
+            local target = lookup(req.account)
+            if not target then return end
+            if tonumber(target.userId) == player.UserId then status.result = "Recipient account" return end
+            pending = {id=req.id, account=req.account, mode=req.amount, amount=amount, expires=req.expires}
+            status.amount = amount
+            status.recipient, status.username = tostring(target.userId), target.name
+            status.result = "Ready"
+            save()
+        elseif req.phase == "send" and pending and pending.id == req.id and pending.account == req.account
+            and pending.mode == req.amount and pending.expires > os.time()
+            and req.recipient == status.recipient and type(req.amounts) == "table"
+            and req.amounts[tostring(player.UserId)] == pending.amount then
+            local remaining = pending.amount
+            pending = nil -- consume before yielding, including on timeout or a lost response
+            while remaining > 0 do
+                status.result = "Recheck failed"
+                local target = lookup(req.account)
+                if not target or tostring(target.userId) ~= req.recipient then return end
+                local funds, daily = balance()
+                if not funds or funds < remaining or (daily and daily < remaining)
+                    or (req.amount == "all" and funds - remaining ~= 1000) then
+                    status.result = "Balance or limit changed"
+                    return
+                end
+                local batch = math.min(remaining, 1000000)
+                if not active() or os.time() >= req.expires then status.result = "Expired" return end
+                local current = HttpService:JSONDecode(readfile(command))
+                if current.id ~= req.id or current.phase ~= "send" then status.result = "Expired" return end
+                status.result = "Unconfirmed"
+                save()
+                if not active() then return end
+                local result = bank:InvokeServer("transfer", target.token, target.userId, batch, "")
+                if result and result.ok == false then status.result = "Rejected" return end
+                if not result or not result.ok or type(result.slip) ~= "table"
+                    or tonumber(result.slip.amount) ~= batch then return end
+                status.sent = status.sent + batch
+                remaining = remaining - batch
+                status.result = remaining == 0 and "Sent" or "Sending"
+                save()
+                if remaining > 0 then task.wait(2) end
+            end
+        end
+    end
+
+    save()
+    print("[Bank] Listening for owner-confirmed Discord transfers")
+    while active() do
+        local before = status.result
+        local ok = pcall(poll)
+        if not ok then warn("[Bank] Request failed. Check transfer history before retrying.") end
+        if before ~= status.result or os.time() - status.time >= 3 then pcall(save) end
+        task.wait(0.75)
+    end
+end)
+
 local character = player.Character or player.CharacterAdded:Wait()
 local humanoid = character:WaitForChild("Humanoid")
 local rootPart = character:WaitForChild("HumanoidRootPart")
