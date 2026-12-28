@@ -511,6 +511,7 @@ local garage = {
     slot = nil, -- Resolved from the current player's cabinet.
     picco = "SAIMAI Picco",
     usePiccoFallback = true, -- Set false to use the original GT3 impound recovery.
+    routeAlignRange = 300, -- Studs from the recorded start or paused position.
     poundPoint = Vector3.new(6509.446, 637.100, -283.087),
     files = {
         outbound = "garage_to_economy.json", store = "economy_to_garage.json",
@@ -2500,8 +2501,7 @@ local function playEconomyRoute(returning, manualTest, recoveryKind)
     local driveSeat = humanoid.SeatPart
     local firstFrame = route[1]
     local lastFrame = route[#route]
-    local routeAnchor = firstFrame.cf
-    local routeStartPose = routeAnchor
+    local routeStartPose = firstFrame.cf
     local checkpoint = trip.drive
     if checkpoint then
         if manualTest or checkpoint.model ~= model or checkpoint.route ~= route
@@ -2510,26 +2510,18 @@ local function playEconomyRoute(returning, manualTest, recoveryKind)
             return false
         end
         routeStartPose = checkpoint.pose
-        routeAnchor = checkpoint.pose
         print(string.format("[EconomyRoute] Resuming %s at %.2fs", trip.stage, checkpoint.elapsed))
     end
     local currentPivot = model:GetPivot()
-    local startDistance = (currentPivot.Position - routeAnchor.Position).Magnitude
+    local startDistance = (currentPivot.Position - routeStartPose.Position).Magnitude
     local relative = routeStartPose:ToObjectSpace(currentPivot)
     local _, startAngle = relative:ToAxisAngle()
 
-    -- A small parking/reboard offset is bridged smoothly to the exact saved
-    -- route start before the recorded route is replayed.
-    local MAX_ROUTE_START_DISTANCE = (not returning and not checkpoint) and 100 or 12
-    local MAX_ROUTE_START_ANGLE = math.rad(180)
-    if startDistance > MAX_ROUTE_START_DISTANCE then
+    -- Allow the same recovery distance after parking, boarding or resuming.
+    if startDistance > garage.routeAlignRange then
         warn(string.format(
-            "[EconomyRoute] Refusing exact CFrame playback: start is %.1f studs and %.1f degrees from the %s endpoint (limits %.1f studs / %.1f degrees). No teleport performed.",
-            startDistance,
-            math.deg(math.abs(startAngle)),
-            checkpoint and "paused route" or (recoveryKind == "fromPound" and "Impound5" or returning and "seller" or "Spawner4"),
-            MAX_ROUTE_START_DISTANCE,
-            math.deg(MAX_ROUTE_START_ANGLE)
+            "[EconomyRoute] Vehicle is %.1f studs from the %s (limit %.1f studs)",
+            startDistance, checkpoint and "paused position" or "route start", garage.routeAlignRange
         ))
         return false
     end
@@ -2540,17 +2532,13 @@ local function playEconomyRoute(returning, manualTest, recoveryKind)
             and model.Parent and humanoid.SeatPart == driveSeat and driveSeat:IsDescendantOf(model)
     end
     if startDistance > 0.75 or math.abs(startAngle) > math.rad(2) then
-        local alignDuration = math.clamp(math.max(
-            startDistance / 8,
-            math.abs(startAngle) / math.rad(60)
-        ), 0.45, 12.5)
+        -- Keep the same easing and average speed even beyond 100 studs.
+        local alignDuration = math.max(0.45, startDistance / 8, math.abs(startAngle) / math.rad(60))
         local alignStarted = os.clock()
         print(string.format("[EconomyRoute] Sliding to saved route start (%.1f studs, %.0f° over %.1fs)",
             startDistance, math.deg(math.abs(startAngle)), alignDuration))
         while os.clock() - alignStarted < alignDuration do
-            if vehicleProtectionRequested or economyTripCancelled or (not manualTest and not automationEnabled)
-                or death.paused() or not humanoid.SeatPart
-                or humanoid.SeatPart ~= driveSeat or not driveSeat:IsDescendantOf(model) then
+            if not canDrive() then
                 zeroVehicleMotion(model)
                 warn(vehicleProtectionRequested
                     and "[EconomyRoute] Start slide stopped for vehicle protection"
