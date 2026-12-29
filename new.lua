@@ -11,7 +11,7 @@ do
     local env = type(getgenv) == "function" and getgenv() or _G
     local last = env.SaimaiRoomStartup
     if type(last) == "table" and last.job == game.JobId and last.place == game.PlaceId
-        and math.abs(os.clock() - last.time) < 10 then return end
+        and (last.joiningMenu or math.abs(os.clock() - last.time) < 10) then return end
     env.SaimaiRoomStartup = {job = game.JobId, place = game.PlaceId, time = os.clock()}
 
     if type(setfpscap) == "function" then
@@ -77,7 +77,8 @@ do
 
     -- Shared by accounts using the same executor workspace.
     local players = game:GetService("Players")
-    local me = players.LocalPlayer or players.PlayerAdded:Wait()
+    while not players.LocalPlayer or not players.LocalPlayer.Parent do task.wait(0.2) end
+    local me = players.LocalPlayer
     local uid = me.UserId
     local folder = "SaimaiRooms"
     local path = folder .. "/" .. uid .. ".txt"
@@ -96,6 +97,7 @@ do
         if not isfile(path) then reserve(0, "idle") end
     end
 
+    local malformed = {}
     local function snapshot(checkPending)
         local accounts, claimed, own = {}, {}, false
         for _, file in ipairs(listfiles(folder)) do
@@ -109,14 +111,65 @@ do
                     task.wait(0.1)
                     room, phase, expires = readfile(file):match("^(%d+) (%a+) (%d+)$")
                 end
-                assert(room, "Cannot verify another account's reservation")
-                if tonumber(expires) > os.time() and (phase == "joining" or (checkPending and id < uid)) then
+                if not room then
+                    -- A crashed writer may leave an empty file. Keep the roster ID
+                    -- but allow a full reservation lifetime before ignoring its claim.
+                    malformed[id] = malformed[id] or os.clock()
+                    assert(os.clock() - malformed[id] >= 60, "Waiting for incomplete room reservation")
+                else
+                    malformed[id] = nil
+                end
+                if room and tonumber(expires) > os.time() and (phase == "joining" or (checkPending and id < uid)) then
                     claimed[tonumber(room)] = true
                 end
             end
         end
         assert(own, "Cannot verify shared room folder")
         return accounts, claimed
+    end
+
+    local retryAfter = {}
+    local function inMenu()
+        return game.PlaceId == MAIN_MENU and players.LocalPlayer == me and me.Parent ~= nil
+    end
+
+    local function joinRoom(remote, id)
+        local failure
+        local deadline = os.clock() + 30
+        local errors = remote.OnClientEvent:Connect(function(kind, result)
+            if kind == "rpError" and type(result) == "table"
+                and (not result.roomId or tonumber(result.roomId) == id) then
+                failure = result.message or "Roleplay join failed"
+            end
+        end)
+        local teleport = me.OnTeleport:Connect(function(state)
+            if state == Enum.TeleportState.Failed then
+                failure = "Teleport failed"
+            else
+                deadline = math.max(deadline, os.clock() + 45)
+            end
+        end)
+        local failed = game:GetService("TeleportService").TeleportInitFailed:Connect(function(player, _, message)
+            if player == me then failure = message or "Teleport could not start" end
+        end)
+        local _, err = pcall(function()
+            remote:FireServer("rpJoin", {roomId = id})
+            local renew = os.clock() + 20
+            while inMenu() and not failure and os.clock() < deadline do
+                if os.clock() >= renew then
+                    pcall(reserve, id, "joining")
+                    renew = os.clock() + 20
+                end
+                task.wait(0.25)
+            end
+        end)
+        errors:Disconnect()
+        teleport:Disconnect()
+        failed:Disconnect()
+        if inMenu() then
+            retryAfter[id] = os.clock() + 40
+            warn("[Rooms] Join failed for room", id, failure or err or "Teleport timed out")
+        end
     end
 
     local function pickRoom()
@@ -133,10 +186,13 @@ do
                     reply = data
                 end
             end)
-            if id then remote:FireServer(action, {roomId = id}) else remote:FireServer(action) end
+            local sent, err = pcall(function()
+                if id then remote:FireServer(action, {roomId = id}) else remote:FireServer(action) end
+            end)
             local deadline = os.clock() + 15
-            while not reply and not failure and os.clock() < deadline do task.wait(0.1) end
+            while sent and inMenu() and not reply and not failure and os.clock() < deadline do task.wait(0.1) end
             listener:Disconnect()
+            assert(sent, err)
             assert(reply, failure or "Room request timed out")
             return reply
         end
@@ -148,6 +204,7 @@ do
         for _, room in ipairs(data.rooms) do
             local id, count = tonumber(room.id), tonumber(room.count)
             if id and id >= 100 and id <= 149 and room.canJoin == true
+                and (retryAfter[id] or 0) <= os.clock()
                 and not room.unknown and count and count >= 0 then
                 table.insert(candidates, {id = id, count = count})
             end
@@ -158,6 +215,7 @@ do
         end)
 
         for _, room in ipairs(candidates) do
+            if not inMenu() then return end
             -- Simultaneous claims go to the lowest user ID. A committed join
             -- always wins, including when a lower ID starts later.
             reserve(room.id, "pending")
@@ -165,7 +223,11 @@ do
             local _, claimed = snapshot(true)
             if not claimed[room.id] then
                 reserve(room.id, "joining")
-                local roster = request("rpRoster", "rpRosterData", room.id)
+                local received, roster = pcall(request, "rpRoster", "rpRosterData", room.id)
+                if not received then
+                    retryAfter[room.id] = os.clock() + 25
+                    error(roster)
+                end
                 local accounts, taken = snapshot(false)
                 local clear = not taken[room.id] and type(roster.players) == "table"
                     and #roster.players >= room.count
@@ -175,23 +237,9 @@ do
                         if not id or id <= 0 or accounts[id] then clear = false break end
                     end
                 end
-                if clear then
+                if clear and inMenu() then
                     print(("Joining RP room #%d | Players: %d"):format(room.id, #roster.players))
-                    local connection
-                    connection = remote.OnClientEvent:Connect(function(kind, result)
-                        if kind == "rpError" and type(result) == "table"
-                            and (not result.roomId or tonumber(result.roomId) == room.id) then
-                            connection:Disconnect()
-                            warn(result.message or "Roleplay join failed")
-                        end
-                    end)
-                    task.delay(30, function()
-                        if connection.Connected then
-                            connection:Disconnect()
-                            warn("RP room transfer not confirmed within 30 seconds")
-                        end
-                    end)
-                    remote:FireServer("rpJoin", {roomId = room.id})
+                    joinRoom(remote, room.id)
                     return
                 end
                 task.wait(1)
@@ -201,15 +249,27 @@ do
         warn("No verified separate RP room available in 100-149")
     end
 
-    local registered, err = pcall(register)
-    if not registered then warn("[Rooms] Shared workspace unavailable", err) end
     if game.PlaceId == MAIN_MENU then
-        if registered then
-            local ok, problem = pcall(pickRoom)
-            if not ok then warn("[Rooms]", problem) end
+        local run = env.SaimaiRoomStartup
+        run.joiningMenu = true
+        local attempts = 0
+        while inMenu() do
+            local _, problem = pcall(function()
+                register()
+                pickRoom()
+            end)
+            if not inMenu() then break end
+            pcall(reserve, 0, "idle")
+            attempts = attempts + 1
+            local delay = math.min(12, 2 * attempts) + math.random(1, 4)
+            warn("[Rooms] Retrying in", delay, "seconds", problem or "")
+            task.wait(delay)
         end
+        run.joiningMenu = false
         return
     end
+    local registered, err = pcall(register)
+    if not registered then warn("[Rooms] Shared workspace unavailable", err) end
 end
 
 -- =========================================
@@ -467,6 +527,9 @@ task.spawn(function()
     local function balance()
         local view = bank:InvokeServer("init")
         if not view or view.ready == false or not tonumber(view.bank) then return end
+        local number = tostring(view.account or ""):gsub("[%s%-]", "")
+        if type(view.account) == "number" then number = string.format("%010d", view.account) end
+        status.source = #number == 10 and number:match("^%d+$") or nil
         -- BankApp only presents a daily allowance for nonnegative values.
         local daily = tonumber(view.dailyLeft)
         if daily and daily < 0 then daily = nil end
@@ -498,6 +561,7 @@ task.spawn(function()
             status.recipient, status.username, status.amount, status.sent = nil, nil, nil, 0
             local funds, daily = balance()
             if not funds then return end
+            if req.source and req.source ~= status.source then status.result = "Sender changed" return end
             local amount = req.amount == "all" and (funds - 1000) or req.amount
             if amount <= 0 then status.result = "At or below reserve" return end
             if funds < amount then status.result = "Insufficient balance" return end
@@ -508,13 +572,13 @@ task.spawn(function()
             local target = lookup(req.account)
             if not target then return end
             if tonumber(target.userId) == player.UserId then status.result = "Recipient account" return end
-            pending = {id=req.id, account=req.account, mode=req.amount, amount=amount, expires=req.expires}
+            pending = {id=req.id, account=req.account, mode=req.amount, amount=amount, expires=req.expires, source=req.source}
             status.amount = amount
             status.recipient, status.username = tostring(target.userId), target.name
             status.result = "Ready"
             save()
         elseif req.phase == "send" and pending and pending.id == req.id and pending.account == req.account
-            and pending.mode == req.amount and pending.expires > os.time()
+            and pending.mode == req.amount and pending.expires > os.time() and req.source == pending.source
             and req.recipient == status.recipient and type(req.amounts) == "table"
             and req.amounts[tostring(player.UserId)] == pending.amount then
             local remaining = pending.amount
@@ -524,7 +588,7 @@ task.spawn(function()
                 local target = lookup(req.account)
                 if not target or tostring(target.userId) ~= req.recipient then return end
                 local funds, daily = balance()
-                if not funds or funds < remaining or (daily and daily < remaining)
+                if not funds or (req.source and req.source ~= status.source) or funds < remaining or (daily and daily < remaining)
                     or (req.amount == "all" and funds - remaining ~= 1000) then
                     status.result = "Balance or limit changed"
                     return
@@ -549,9 +613,15 @@ task.spawn(function()
         end
     end
 
+    pcall(balance)
+    local retrySource = os.time() + 60
     save()
     print("[Bank] Listening for owner-confirmed Discord transfers")
     while active() do
+        if not status.source and os.time() >= retrySource then
+            retrySource = os.time() + 60
+            pcall(balance)
+        end
         local before = status.result
         local ok = pcall(poll)
         if not ok then warn("[Bank] Request failed. Check transfer history before retrying.") end
