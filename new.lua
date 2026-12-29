@@ -1424,11 +1424,6 @@ local function walkToGoal(goalPos, arriveDist, timeout, onDone, liveGoalProvider
             end
         end
 
-        if validLeg and attempts >= 2 then
-            stopNavLoop(clearAt)
-            onDone(false)
-            return
-        end
         local myPos = rootPart.Position
         local flatToGoal = Vector3.new(activeGoal.X - myPos.X, 0, activeGoal.Z - myPos.Z)
         if flatToGoal.Magnitude <= ARRIVE_DIST then
@@ -1439,6 +1434,11 @@ local function walkToGoal(goalPos, arriveDist, timeout, onDone, liveGoalProvider
             return
         end
 
+        if validLeg and attempts >= 2 then
+            stopNavLoop(clearAt)
+            onDone(false)
+            return
+        end
         if (myPos - lastPos).Magnitude >= 0.35 then
             lastPos = myPos
             lastProgress = os.clock()
@@ -1498,8 +1498,8 @@ local function walkToGoal(goalPos, arriveDist, timeout, onDone, liveGoalProvider
         local moveDir = flat.Magnitude > 0.05 and flat.Unit
             or (flatToGoal.Magnitude > 0.05 and flatToGoal.Unit or Vector3.zero)
 
-        local speedScale = 1
-        humanoid.WalkSpeed = NAV_RUN_SPEED
+        local speedScale = validLeg and flatToGoal.Magnitude < 4 and 0.55 or 1
+        humanoid.WalkSpeed = NAV_RUN_SPEED * speedScale
         humanoid:Move(moveDir, false)
 
         local lookPos = myPos + moveDir
@@ -1510,7 +1510,7 @@ local function walkToGoal(goalPos, arriveDist, timeout, onDone, liveGoalProvider
     return navId
 end
 
-local function waitWalkToGoal(goalPos, arriveDist, timeout, liveGoalProvider, allowManualWhenOff, clearAt, validLeg)
+local function waitWalkToGoal(goalPos, arriveDist, timeout, liveGoalProvider, allowManualWhenOff, clearAt, validLeg, canBoard)
     local finished = false
     local okResult = false
 
@@ -1519,6 +1519,7 @@ local function waitWalkToGoal(goalPos, arriveDist, timeout, liveGoalProvider, al
         finished = true
     end, liveGoalProvider, clearAt, validLeg)
 
+    local nextCheck = 0
     while not finished do
         -- Detect navigation cancellation.
         if not navBound or navId ~= protection.navId then
@@ -1537,6 +1538,13 @@ local function waitWalkToGoal(goalPos, arriveDist, timeout, liveGoalProvider, al
             return false
         end
 
+        if canBoard and os.clock() >= nextCheck then
+            nextCheck = os.clock() + 0.2
+            if validLeg() and canBoard() then
+                stopNavLoop(clearAt)
+                return true
+            end
+        end
         task.wait(0.05)
     end
 
@@ -1670,7 +1678,7 @@ function boarding.plan(car, driver, attempt)
     if clearance < 0 or (clearance < AGENT_RADIUS and (z <= zmin or z >= zmax)) then
         -- If already beyond a bumper, stay on that end of the car.
         if z > zmin and z < zmax then
-            if attempt == 2 then frontFirst = not frontFirst end
+            if attempt % 2 == 0 then frontFirst = not frontFirst end
             local corner = point(opposite - side*margin, frontFirst and front or rear)
             if not corner then return nil end
             table.insert(route, corner)
@@ -1679,36 +1687,95 @@ function boarding.plan(car, driver, attempt)
         if not corner then return nil end
         table.insert(route, corner)
     end
-    local offsets = { 0, 1.4, -1.4 }
-    local goal = point(edge + side*(AGENT_RADIUS + 0.65), offsets[attempt])
-    if not goal then return nil end
+    local offsets = { 0, 1.6, -1.6, 0, 2.8, -2.8 }
+    local gap = AGENT_RADIUS + (attempt <= 3 and 0.65 or 1.8)
+    local goal = point(edge + side*gap, offsets[attempt])
+    local function inRange()
+        local d = rootPart.Position - driver.Position
+        if os.clock() < (boarding.retryPromptAt or 0) or d.Magnitude > 9 or math.abs(d.Y) > 5 or (d:Dot(right)-edge)*side < 0
+            or math.abs(d:Dot(forward)) > 3.5 or not onFoot.ready() then return false end
+        local hit = workspace:Raycast(rootPart.Position, -d, rayParams)
+        return not hit and boarding.prompt(car, driver) ~= nil
+    end
+    if not goal then return nil, inRange end
     table.insert(route, goal)
-    return route
+    return route, inRange
+end
+
+-- Try a short grounded detour away from the blocked leg, alternating sides.
+function boarding.detour(goal, attempt, deadline, clearAt, valid)
+    local origin = rootPart.Position
+    local d = goal - origin
+    local flat = Vector3.new(d.X, 0, d.Z)
+    if flat.Magnitude < 0.1 then return end
+    local forward = flat.Unit
+    local side = Vector3.new(-forward.Z, 0, forward.X) * (attempt % 2 == 0 and -1 or 1)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {character}
+    params.RespectCanCollide = true
+    if deadline - os.clock() >= 3 and valid() and onFoot.ready() then
+        local low = workspace:Raycast(origin - Vector3.new(0,1.7,0), forward*2.5, params)
+        if low and math.abs(low.Normal.Y) < 0.5 and not low.Instance:IsDescendantOf(vehicle)
+            and not workspace:Raycast(origin, forward*3, params)
+            and not workspace:Raycast(origin, Vector3.new(0,5,0), params) then
+            humanoid.Jump = true
+            return
+        end
+    end
+    for _, offset in ipairs({side*3 - forward*2, -side*3 - forward*2, -forward*3}) do
+        local remaining = deadline - os.clock()
+        if remaining < 3 or not valid() or not onFoot.ready() then return end
+        local floor = workspace:Raycast(origin + offset, Vector3.new(0,-6,0), params)
+        if floor and floor.Normal.Y >= 0.7 and not floor.Instance:IsDescendantOf(vehicle)
+            and not workspace:Raycast(origin, offset, params) then
+            print("[Board] Trying a short detour before replanning")
+            waitWalkToGoal(floor.Position, 1.25, 2, nil, false, clearAt, valid)
+            return
+        end
+    end
 end
 
 function boarding.approach(car, driver, budget, clearAt)
     local deadline = os.clock() + budget
-    for attempt = 1, 3 do
+    for attempt = 1, 6 do
+        if not automationEnabled or os.clock() >= deadline
+            or (clearAt and workspace:GetServerTimeNow() >= clearAt) then return nil end
         if not protection.owns(clearAt) or death.paused() or vehicle ~= car or not car.Parent
             or not driver:IsDescendantOf(car) or humanoid.SeatPart or trip.missingSince then return nil end
         local startCF = driver.CFrame
-        local route = boarding.plan(car, driver, attempt)
+        local route, inRange = boarding.plan(car, driver, attempt)
+        if inRange and inRange() then return rootPart.Position end
         if route then
             local function unchanged()
-                return vehicle == car and car.Parent and driver:IsDescendantOf(car)
+                return automationEnabled and protection.owns(clearAt) and not death.paused()
+                    and not trip.missingSince and os.clock() < deadline
+                    and (not clearAt or workspace:GetServerTimeNow() < clearAt)
+                    and vehicle == car and car.Parent and driver:IsDescendantOf(car)
                     and (driver.Position - startCF.Position).Magnitude < 1.5
                     and driver.CFrame.LookVector:Dot(startCF.LookVector) > 0.985
             end
             for i, goal in ipairs(route) do
                 if not protection.owns(clearAt) or death.paused() or not unchanged() then break end
                 local final = i == #route
-                local tolerance = final and 0.95 or 1.2
+                local tolerance = final and 1.7 or 1.2
                 local delta = goal - rootPart.Position
                 if Vector3.new(delta.X, 0, delta.Z).Magnitude > tolerance then
                     local remaining = deadline - os.clock()
                     if remaining <= 0 then return nil end
                     local timeout = math.min(remaining, 5 + delta.Magnitude / math.max(5, NAV_RUN_SPEED * 0.5))
-                    if not waitWalkToGoal(goal, tolerance, timeout, nil, false, clearAt, unchanged) then break end
+                    local reached = waitWalkToGoal(goal, tolerance, timeout, nil, false, clearAt, unchanged, inRange)
+                    if not unchanged() then break end
+                    if inRange() then return rootPart.Position end
+                    if not reached then
+                        local left = (goal - rootPart.Position).Magnitude
+                        warn(string.format("[Board] Approach %d leg %d/%d stalled, %.1f studs from goal",
+                            attempt, i, #route, left))
+                        if attempt < 6 and attempt % 2 == 0 then
+                            boarding.detour(goal, attempt / 2, deadline, clearAt, unchanged)
+                        end
+                        break
+                    end
                 end
                 if final and unchanged() and math.abs(goal.Y - rootPart.Position.Y) <= 5 then
                     print("[Board] Reached driver side on approach", attempt)
@@ -3236,6 +3303,7 @@ local function reboardEconomyVehicle(clearAt, returning)
         and math.abs(delta.Y) <= 5 and (driver.Position - rootPart.Position).Magnitude <= 9 then
         BOARD_DONE = false
         boarded = tryBoardVehicle(clearAt, car, driver)
+        if not boarded then boarding.retryPromptAt = os.clock() + 10 end
     end
     if returning and not boarded and protection.owns(clearAt) and not death.paused()
         and vehicle == car and (not humanoid.SeatPart or humanoid.SeatPart:IsDescendantOf(car)) then
