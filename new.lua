@@ -1,11 +1,29 @@
 -- Run this entry point on each place load. Other maps have no fishing setup.
+local startup = {}
+-- Daily restarts in Thailand time (UTC+7). All margins are seconds.
+startup.schedule = {
+    hours = {2, 12, 17}, blockDeparture = 300, returnCar = 180, walkHome = 120, resumeAfter = 120,
+}
+function startup.restartWait(lead, after)
+    local seconds = (workspace:GetServerTimeNow() + 7 * 3600) % 86400
+    for _, hour in ipairs(startup.schedule.hours) do
+        local untilReset = hour * 3600 - seconds
+        if untilReset <= lead and untilReset > -after then return untilReset + after end
+    end
+    return 0
+end
+
+function startup.nearRestart(lead)
+    return startup.restartWait(lead, startup.schedule.resumeAfter) > 0
+end
+
 do
     local LOW_GRAPHICS = true
     local TARGET_FPS = 30
     local MAIN_MENU = 94073499984480
     local ROLEPLAY = 92008398898600
-    if game.PlaceId ~= MAIN_MENU and game.PlaceId ~= ROLEPLAY then return end
     if not game:IsLoaded() then game.Loaded:Wait() end
+    if game.PlaceId ~= MAIN_MENU and game.PlaceId ~= ROLEPLAY then return end
 
     -- Auto-execute and a queued launch can both run during the same arrival.
     local env = type(getgenv) == "function" and getgenv() or _G
@@ -66,6 +84,7 @@ do
         local ok, exists = pcall(isfile, "new.lua")
         if ok and exists then
             local queued, err = pcall(queue, [[
+                if not game:IsLoaded() then game.Loaded:Wait() end
                 if game.PlaceId == 94073499984480 or game.PlaceId == 92008398898600 then
                     local start, err = loadstring(readfile("new.lua"))
                     if start then start() else warn(err) end
@@ -129,6 +148,9 @@ do
     end
 
     local retryAfter = {}
+    local function menuWait()
+        return startup.restartWait(startup.schedule.walkHome, startup.schedule.resumeAfter + uid % 16)
+    end
     local function inMenu()
         return game.PlaceId == MAIN_MENU and players.LocalPlayer == me and me.Parent ~= nil
     end
@@ -215,7 +237,7 @@ do
         end)
 
         for _, room in ipairs(candidates) do
-            if not inMenu() then return end
+            if not inMenu() or menuWait() > 0 then return end
             -- Simultaneous claims go to the lowest user ID. A committed join
             -- always wins, including when a lower ID starts later.
             reserve(room.id, "pending")
@@ -238,6 +260,8 @@ do
                     end
                 end
                 if clear and inMenu() then
+                    -- A roster request can cross the restart boundary.
+                    if menuWait() > 0 then return end
                     print(("Joining RP room #%d | Players: %d"):format(room.id, #roster.players))
                     joinRoom(remote, room.id)
                     return
@@ -256,6 +280,18 @@ do
         while inMenu() do
             local _, problem = pcall(function()
                 register()
+                local waitTime = menuWait()
+                if waitTime > 0 then
+                    reserve(0, "idle")
+                    print(("[Rooms] Scheduled restart. Waiting %ds before refreshing rooms"):format(math.ceil(waitTime)))
+                    repeat
+                        task.wait(math.min(5, waitTime))
+                        waitTime = menuWait()
+                    until waitTime <= 0 or not inMenu()
+                    if not inMenu() then return end
+                    attempts = 0
+                    retryAfter = {}
+                end
                 pickRoom()
             end)
             if not inMenu() then break end
@@ -280,19 +316,9 @@ local Players = game:GetService("Players")
 
 local player = Players.LocalPlayer or Players.PlayerAdded:Wait()
 local START_AUTOMATION_ENABLED = true -- Set false to start with the automation master switch OFF.
-local startup = { point = Vector3.new(7155.531, 637.000, -192.296), arrived = false }
--- Daily restarts in Thailand time (UTC+7). All margins are seconds.
-startup.schedule = {
-    hours = {2, 12, 17}, blockDeparture = 300, returnCar = 180, walkHome = 120, resumeAfter = 60,
-}
-function startup.nearRestart(lead)
-    local seconds = (workspace:GetServerTimeNow() + 7 * 3600) % 86400
-    for _, hour in ipairs(startup.schedule.hours) do
-        local untilReset = hour * 3600 - seconds
-        if untilReset <= lead and untilReset > -startup.schedule.resumeAfter then return true end
-    end
-    return false
-end
+startup.point = Vector3.new(7155.531, 637.000, -192.296)
+startup.arrived = false
+
 local GT3_SLOT_OVERRIDE = nil -- For multiple GT3s, paste the full quoted slot shown in the garage log.
 
 -- Keep routine fishing chatter out of the executor log while preserving
